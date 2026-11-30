@@ -37,6 +37,8 @@ public class AppDownloader {
     private AppDownloadTask mDownloadTask;
     private volatile boolean mAllowMetered = true;
     private volatile MyRequest mActiveRequest;
+    // HR TUBE(update-speed): the multi-connection transfer that is running, if any
+    private volatile ParallelDownloader mParallel;
     private volatile boolean mCancelled;
     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
 
@@ -97,6 +99,10 @@ public class AppDownloader {
         if (request != null) {
             request.cancel();
         }
+        ParallelDownloader parallel = mParallel;
+        if (parallel != null) {
+            parallel.cancel();
+        }
     }
 
     private void upgradeToUserInitiated() {
@@ -156,6 +162,18 @@ public class AppDownloader {
             }
             File outputFile = new File(cacheDir, CURRENT_APK);
             String path = null;
+
+            // HR TUBE(update-speed): the user asked for this update, so fetch it over several connections
+            // at once. Anything unusual (no range support, a failing part, metered refusal) just falls
+            // through to the original single-connection download below. A background download the user
+            // did not ask for (mAllowMetered false) always takes the original path.
+            if (mAllowMetered && !mCancelled) {
+                path = downloadInParts(uri, outputFile);
+                if (path != null || mCancelled) {
+                    return path;
+                }
+            }
+
             try {
                 DownloadManager manager = new DownloadManager(mContext);
                 MyRequest request = new MyRequest(Uri.parse(uri));
@@ -189,6 +207,32 @@ public class AppDownloader {
                 Log.e(TAG, ex.getMessage(), ex);
             }
             return path;
+        }
+    }
+
+    /** @return the finished file's path, or null (the file is already deleted) */
+    private String downloadInParts(String uri, File outputFile) {
+        ThrottledProgress progress = new ThrottledProgress();
+        ParallelDownloader fast = new ParallelDownloader(uri, outputFile,
+                (bytesRead, contentLength, done) -> progress.update(bytesRead, contentLength, done));
+        mParallel = fast;
+
+        try {
+            boolean ok = fast.run();
+
+            if (mCancelled) {
+                FileHelpers.delete(outputFile.getPath());
+                return null;
+            }
+
+            if (ok && outputFile.length() > mMinApkSizeBytes) {
+                return outputFile.getPath();
+            }
+
+            FileHelpers.delete(outputFile.getPath());
+            return null;
+        } finally {
+            mParallel = null;
         }
     }
 
